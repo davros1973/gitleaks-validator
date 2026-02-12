@@ -15,6 +15,7 @@ COPY gitleaks_parser.py .
 COPY gitleaks_runner.py .
 COPY validator.py .
 COPY replacer.py .
+COPY infrastructure.py .
 
 RUN mkdir -p /app/logs
 
