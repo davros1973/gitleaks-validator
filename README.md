@@ -161,6 +161,59 @@ docker exec gitleaks-validator id
 chown -R <uid>:<gid> /path/to/shared/scan /path/to/shared/reports
 ```
 
+## Sending Files
+
+Files are sent as JSON string values — `{"filename": "file content"}`. Your JSON library handles all escaping automatically (`json.dumps` in Python, `JSON.stringify` in JS, etc.). No manual escaping is needed.
+
+### Supported File Types
+
+Any **text** file works: Markdown, YAML, JSON, Python, shell scripts, TOML, `.env` files, XML, HTML, config files, etc. The content is serialised as a JSON string, written to disk as UTF-8, then gitleaks scans it normally.
+
+JSON files work fine — your JSON content gets embedded as an escaped string value inside the request JSON. The server deserialises it back to the original content before scanning.
+
+### Caller Example
+
+```python
+import json
+import urllib.request
+
+# Read files as text — your JSON library handles escaping
+files = {}
+for path in paths_to_scan:
+    files[path.name] = path.read_text(encoding="utf-8")
+
+payload = {
+    "files": files,
+    "known_secrets": [
+        {"pattern": "sk-proj-abc123", "replacement": "${API_KEY}"},
+    ],
+    "infrastructure_patterns": [
+        {"pattern": "10.0.0.50", "replacement": "${DB_HOST}"},
+    ],
+}
+
+req = urllib.request.Request(
+    "http://your-host:8209/scan",
+    data=json.dumps(payload).encode(),  # escaping is automatic
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+resp = urllib.request.urlopen(req)
+result = json.loads(resp.read())
+
+# result["files"] contains the modified file contents
+for filename, content in result["files"].items():
+    Path(filename).write_text(content, encoding="utf-8")
+```
+
+### Limitations
+
+- **Text files only** — binary files (images, PDFs, compiled code) cannot be sent as JSON strings. No base64 support.
+- **UTF-8 encoding** — files must be valid UTF-8. Other encodings (Latin-1, Windows-1252, Shift-JIS) will cause errors when the server writes them to disk.
+- **No null bytes** — JSON strings cannot contain `\0`. This is rarely an issue with text files.
+- **Request size** — no explicit limit is configured, but the entire request body is held in memory. A few hundred files totalling a few MB is fine. Sending hundreds of megabytes as JSON strings is not recommended.
+- **Flat or shallow structure** — filenames can include subdirectory paths (e.g. `"src/config.yaml"`), but path traversal components (`..`) are stripped for security.
+
 ## Architecture
 
 ```
