@@ -1,43 +1,48 @@
 """
 Gitleaks Validator — FastAPI service.
 
-Provides a REST API for LLM-powered gitleaks secret validation and
-replacement. Runs alongside a standard gitleaks container and uses
-shared Docker volumes for file exchange.
+Network-accessible wrapper around the gitleaks Docker container.
+Receives scan requests via HTTP, triggers the gitleaks container
+via Docker API (mounted socket), validates findings with a local
+LLM, and produces two-tier sanitised output.
 
 Endpoints:
   GET  /          — service info
-  GET  /health    — health check (LLM + gitleaks connectivity)
-  POST /scan      — scan files for secrets (gitleaks + LLM validation)
-  POST /validate  — validate a pre-existing gitleaks JSON report
+  GET  /health    — health check (Docker, gitleaks, LLM)
+  POST /scan      — scan files via gitleaks → validate → replace
+  POST /validate  — validate pre-existing gitleaks findings
   POST /replace   — replace validated secrets in files
 
 Environment variables:
-  VLLM_PRIMARY_BASE_URL  — vLLM OpenAI-compatible base URL
-  VLLM_PRIMARY_API_KEY   — vLLM Bearer token
-  LLM_MODEL              — model name (default: auto-detect)
-  KNOWN_SECRETS          — comma-separated known secret values
-  GITLEAKS_COMMAND        — command to invoke gitleaks (default: gitleaks)
-  MAX_WORKERS            — max concurrent LLM calls (default: 4)
-  LOG_LEVEL              — logging level (default: INFO)
+  VLLM_PRIMARY_BASE_URL        — vLLM OpenAI-compatible base URL
+  VLLM_PRIMARY_API_KEY         — vLLM Bearer token
+  LLM_MODEL                    — model name (default: auto-detect)
+  KNOWN_SECRETS                — comma-separated known secret values
+  GITLEAKS_IMAGE               — gitleaks Docker image (default: ghcr.io/gitleaks/gitleaks:latest)
+  GITLEAKS_SCAN_HOST_PATH      — Docker host path for scan volume
+  GITLEAKS_REPORTS_HOST_PATH   — Docker host path for reports volume
+  GITLEAKS_CONFIG_HOST_PATH    — Docker host path for config volume
+  MAX_WORKERS                  — max concurrent LLM calls (default: 4)
+  LOG_LEVEL                    — logging level (default: INFO)
 """
 
 import json
 import logging
 import os
 import shutil
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from gitleaks_parser import GitleaksFinding, GitleaksReport, parse_gitleaks_json
 from gitleaks_runner import (
+    CONFIG_PATH,
     REPORTS_PATH,
     SCAN_PATH,
+    check_docker,
     deploy_config,
     run_gitleaks,
     stage_files,
@@ -64,7 +69,12 @@ VLLM_BASE_URL = os.environ.get("VLLM_PRIMARY_BASE_URL", "")
 VLLM_API_KEY = os.environ.get("VLLM_PRIMARY_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "auto")
 MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "4"))
-GITLEAKS_COMMAND = os.environ.get("GITLEAKS_COMMAND", "gitleaks")
+GITLEAKS_IMAGE = os.environ.get(
+    "GITLEAKS_IMAGE", "ghcr.io/gitleaks/gitleaks:latest"
+)
+GITLEAKS_SCAN_HOST_PATH = os.environ.get("GITLEAKS_SCAN_HOST_PATH", "")
+GITLEAKS_REPORTS_HOST_PATH = os.environ.get("GITLEAKS_REPORTS_HOST_PATH", "")
+GITLEAKS_CONFIG_HOST_PATH = os.environ.get("GITLEAKS_CONFIG_HOST_PATH", "")
 KNOWN_SECRETS_RAW = os.environ.get("KNOWN_SECRETS", "")
 
 # Parse known secrets from comma-separated env var
@@ -118,11 +128,11 @@ replacer = SecretReplacer(infra_detector=infra_detector)
 app = FastAPI(
     title="Gitleaks Validator",
     description=(
-        "LLM-powered gitleaks finding validation and replacement. "
-        "Produces two output tiers: private (secrets replaced, "
-        "infrastructure preserved) and public (secrets + infrastructure "
-        "replaced). Runs alongside gitleaks, validates findings with a "
-        "local LLM, and produces sanitised file outputs."
+        "Network-accessible wrapper around gitleaks. Receives scan "
+        "requests via HTTP, triggers the gitleaks container via Docker, "
+        "validates findings with a local LLM, and produces two-tier "
+        "sanitised output: private (secrets replaced, infrastructure "
+        "preserved) and public (secrets + infrastructure replaced)."
     ),
     version="0.1.0",
 )
@@ -228,8 +238,12 @@ class ValidateResponse(BaseModel):
 
 class ScanRequest(BaseModel):
     """Request body for POST /scan."""
-    scan_path: str = Field(
-        ..., description="Path to directory to scan (inside shared volume)."
+    scan_path: Optional[str] = Field(
+        None,
+        description=(
+            "Path to directory to scan (inside shared volume). "
+            "Defaults to /shared/scan."
+        ),
     )
     toml_config: Optional[str] = Field(
         None, description="Custom gitleaks TOML configuration content."
@@ -296,12 +310,22 @@ async def root():
 
 @app.get("/health")
 async def health():
-    """Health check — verifies LLM and gitleaks connectivity."""
+    """Health check — verifies Docker, gitleaks, and LLM connectivity."""
     checks: Dict[str, Any] = {
         "status": "healthy",
-        "llm": {"available": False},
+        "docker": {"available": False},
         "gitleaks": {"available": False},
+        "llm": {"available": False},
     }
+
+    # Check Docker + gitleaks image
+    docker_ok, gitleaks_ok, docker_info = check_docker(GITLEAKS_IMAGE)
+    checks["docker"] = {"available": docker_ok, **docker_info.get("docker", {})}
+    checks["gitleaks"] = {
+        "available": gitleaks_ok, **docker_info.get("gitleaks", {})
+    }
+    if not docker_ok or not gitleaks_ok:
+        checks["status"] = "degraded"
 
     # Check LLM
     if llm_client and VLLM_BASE_URL:
@@ -319,29 +343,6 @@ async def health():
             checks["status"] = "degraded"
     else:
         checks["llm"]["error"] = "Not configured"
-        checks["status"] = "degraded"
-
-    # Check gitleaks
-    try:
-        from gitleaks_runner import SCAN_PATH
-        # Simple check: can we find the gitleaks binary/command?
-        import subprocess
-        result = subprocess.run(
-            GITLEAKS_COMMAND.split() + ["version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            checks["gitleaks"] = {
-                "available": True,
-                "version": result.stdout.strip(),
-            }
-        else:
-            checks["gitleaks"]["error"] = result.stderr.strip()
-            checks["status"] = "degraded"
-    except Exception as exc:
-        checks["gitleaks"]["error"] = str(exc)
         checks["status"] = "degraded"
 
     return checks
@@ -396,33 +397,50 @@ async def validate_findings(request: ValidateRequest):
 
 @app.post("/scan", response_model=ScanResponse)
 async def scan_directory(request: ScanRequest):
-    """Full pipeline: scan → validate → optionally replace.
+    """Full pipeline: trigger gitleaks container → validate → replace.
 
-    The scan path must be accessible from the container (typically
-    via the shared volume mount).
+    Calls the companion gitleaks Docker container via Docker API,
+    then validates findings with LLM, then optionally replaces
+    secrets and infrastructure.
+
+    Files must be pre-staged in the shared scan volume (the same
+    host directory mounted in both containers).
     """
     if not validator:
         raise HTTPException(status_code=503, detail="Validator not initialised")
 
+    if not GITLEAKS_SCAN_HOST_PATH or not GITLEAKS_REPORTS_HOST_PATH:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "GITLEAKS_SCAN_HOST_PATH and GITLEAKS_REPORTS_HOST_PATH "
+                "must be configured"
+            ),
+        )
+
     start = time.monotonic()
-    scan_path = Path(request.scan_path)
+    scan_path = Path(request.scan_path) if request.scan_path else SCAN_PATH
 
     if not scan_path.exists():
         raise HTTPException(
             status_code=400,
-            detail=f"Scan path does not exist: {request.scan_path}",
+            detail=f"Scan path does not exist: {scan_path}",
         )
 
     # Deploy custom config if provided
-    config_file = None
+    config_name = None
     if request.toml_config:
-        config_file = deploy_config(request.toml_config)
+        deploy_config(request.toml_config)
+        config_name = "gitleaks.toml"
 
-    # Run gitleaks
+    # Run gitleaks container via Docker
     gitleaks_report = run_gitleaks(
-        scan_dir=scan_path,
-        config_file=config_file,
-        gitleaks_command=GITLEAKS_COMMAND,
+        scan_host_path=GITLEAKS_SCAN_HOST_PATH,
+        reports_host_path=GITLEAKS_REPORTS_HOST_PATH,
+        config_host_path=GITLEAKS_CONFIG_HOST_PATH or None,
+        gitleaks_image=GITLEAKS_IMAGE,
+        reports_dir=REPORTS_PATH,
+        custom_config=config_name,
     )
 
     response_data: Dict[str, Any] = {
@@ -457,8 +475,8 @@ async def scan_directory(request: ScanRequest):
         if request.replace:
             replacement_map = replacer.build_replacement_map(validation)
             if replacement_map:
-                public_dir = scan_path.parent / "output" / "public"
-                private_dir = scan_path.parent / "output" / "private"
+                public_dir = Path("/shared/output/public")
+                private_dir = Path("/shared/output/private")
 
                 rep_report = replacer.replace_in_directory(
                     input_dir=scan_path,

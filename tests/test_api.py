@@ -4,7 +4,7 @@ FastAPI endpoint tests for gitleaks-validator.
 Uses httpx + FastAPI TestClient for in-process testing without
 a running server.
 
-Run with: python -m pytest tests/ -v
+Run with: python -m unittest discover tests -v
 """
 
 import json
@@ -45,6 +45,25 @@ class TestEndpoints(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIn("status", data)
+        # Should report docker/gitleaks/llm checks
+        self.assertIn("docker", data)
+        self.assertIn("gitleaks", data)
+        self.assertIn("llm", data)
+
+    def test_scan_requires_host_paths(self):
+        """POST /scan returns 503 when host paths not configured."""
+        # With empty GITLEAKS_SCAN_HOST_PATH, should get 503
+        import app as app_module
+        original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
+        original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
+        try:
+            app_module.GITLEAKS_SCAN_HOST_PATH = ""
+            app_module.GITLEAKS_REPORTS_HOST_PATH = ""
+            response = self.client.post("/scan", json={})
+            self.assertEqual(response.status_code, 503)
+        finally:
+            app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
+            app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
 
     def test_validate_empty_findings(self):
         """POST /validate with empty findings."""
