@@ -33,6 +33,47 @@ CONFIG_PATH = Path("/shared/config")
 REPORT_FILE = "report.json"
 
 
+def generate_toml_rules(
+    patterns: List[Tuple[str, str]],
+    prefix: str = "extra",
+) -> str:
+    """Generate gitleaks TOML rules from pattern/replacement pairs.
+
+    Each pair becomes a ``[[rules]]`` block that gitleaks will check
+    in addition to its 222 built-in rules.
+
+    Args:
+        patterns: List of ``(regex_pattern, replacement)`` tuples.
+        prefix: Rule ID prefix (default: ``extra``).
+
+    Returns:
+        TOML string with ``[[rules]]`` blocks.
+    """
+    if not patterns:
+        return ""
+
+    lines: List[str] = [
+        "# Auto-generated extra rules",
+        "",
+    ]
+
+    for idx, (pattern, replacement) in enumerate(patterns):
+        rule_id = f"{prefix}-{idx:03d}"
+        desc = f"Extra pattern {idx}: {pattern[:40]}"
+        # Escape TOML strings
+        escaped_pattern = pattern.replace("\\", "\\\\").replace('"', '\\"')
+        escaped_desc = desc.replace('"', '\\"')
+        lines.extend([
+            "[[rules]]",
+            f'id = "{rule_id}"',
+            f'description = "{escaped_desc}"',
+            f'regex = \'\'\'{escaped_pattern}\'\'\'',
+            "",
+        ])
+
+    return "\n".join(lines)
+
+
 def stage_files(
     source_dir: Path,
     scan_dir: Optional[Path] = None,

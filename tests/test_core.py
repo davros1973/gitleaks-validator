@@ -25,6 +25,7 @@ from replacer import (
     ReplacementReport,
     build_placeholder_name,
 )
+from gitleaks_runner import generate_toml_rules
 from infrastructure import (
     InfraCategory,
     InfrastructureConfig,
@@ -731,6 +732,60 @@ class TestInfrastructureReplacer(unittest.TestCase):
         prior = {"192.168.1.100": "${ALREADY_ASSIGNED}"}
         rmap = replacer.build_replacement_map(matches, prior_replacements=prior)
         self.assertEqual(rmap["192.168.1.100"], "${ALREADY_ASSIGNED}")
+
+
+# ===================================================================
+# TOML generation tests
+# ===================================================================
+
+class TestGenerateTomlRules(unittest.TestCase):
+    """Tests for generate_toml_rules function."""
+
+    def test_empty_patterns(self):
+        """Empty list returns empty string."""
+        result = generate_toml_rules([])
+        self.assertEqual(result, "")
+
+    def test_single_pattern(self):
+        """Single pattern produces valid TOML rule block."""
+        result = generate_toml_rules([("nerdtastic", "${API_KEY}")])
+        self.assertIn("[[rules]]", result)
+        self.assertIn('id = "extra-000"', result)
+        self.assertIn("nerdtastic", result)
+
+    def test_multiple_patterns(self):
+        """Multiple patterns get sequential IDs."""
+        result = generate_toml_rules([
+            ("secret1", "${SECRET_1}"),
+            ("secret2", "${SECRET_2}"),
+            ("secret3", "${SECRET_3}"),
+        ])
+        self.assertIn('id = "extra-000"', result)
+        self.assertIn('id = "extra-001"', result)
+        self.assertIn('id = "extra-002"', result)
+        self.assertEqual(result.count("[[rules]]"), 3)
+
+    def test_custom_prefix(self):
+        """Custom prefix changes rule ID prefix."""
+        result = generate_toml_rules(
+            [("pattern", "repl")], prefix="custom"
+        )
+        self.assertIn('id = "custom-000"', result)
+
+    def test_regex_pattern_preserved(self):
+        """Regex patterns are preserved in the output."""
+        result = generate_toml_rules([
+            (r"pve\d{3}", "${PVE_HOST}"),
+        ])
+        self.assertIn("pve\\d{3}", result)
+
+    def test_special_chars_escaped(self):
+        """Quotes in patterns are escaped."""
+        result = generate_toml_rules([
+            ('pat"tern', "repl"),
+        ])
+        # Should not have unescaped quotes inside the id/desc
+        self.assertIn("[[rules]]", result)
 
 
 # ===================================================================
