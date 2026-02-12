@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
+from gitleaks_parser import GitleaksFinding, GitleaksReport
 
 
 class TestEndpoints(unittest.TestCase):
@@ -54,50 +55,39 @@ class TestEndpoints(unittest.TestCase):
 
     def test_scan_requires_host_paths(self):
         """POST /scan returns 503 when host paths not configured."""
-        # With empty GITLEAKS_SCAN_HOST_PATH, should get 503
         import app as app_module
         original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
         original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
         try:
             app_module.GITLEAKS_SCAN_HOST_PATH = ""
             app_module.GITLEAKS_REPORTS_HOST_PATH = ""
-            response = self.client.post("/scan", json={})
+            response = self.client.post("/scan", json={
+                "files": {"test.txt": "hello"},
+            })
             self.assertEqual(response.status_code, 503)
         finally:
             app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
             app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
 
-    def test_scan_accepts_pattern_fields(self):
-        """POST /scan accepts known_secrets, infrastructure_patterns, extra_patterns."""
+    def test_scan_rejects_empty_files(self):
+        """POST /scan returns 400 when no files provided."""
         import app as app_module
         original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
         original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
         try:
             app_module.GITLEAKS_SCAN_HOST_PATH = "/tmp/scan"
             app_module.GITLEAKS_REPORTS_HOST_PATH = "/tmp/reports"
-
-            # Should fail on scan_path not existing, not on validation
             response = self.client.post("/scan", json={
-                "known_secrets": [
-                    {"pattern": "nerdtastic", "replacement": "${API_KEY}"},
-                ],
-                "infrastructure_patterns": [
-                    {"pattern": "192.168.70.", "replacement": "10.10.80."},
-                ],
-                "extra_patterns": [
-                    {"pattern": "pve\\d{3}", "replacement": "${PVE_HOST}"},
-                ],
+                "files": {},
             })
-            # Should be 400 (path doesn't exist), not 422 (validation)
-            self.assertIn(response.status_code, [400, 503])
+            self.assertEqual(response.status_code, 400)
         finally:
             app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
             app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
 
-    def test_scan_with_mock_gitleaks(self):
-        """POST /scan with mocked gitleaks returns replaced content."""
+    def test_scan_accepts_pattern_fields(self):
+        """POST /scan accepts files, known_secrets, infrastructure_patterns, extra_patterns."""
         import app as app_module
-        from gitleaks_parser import GitleaksFinding, GitleaksReport
 
         with tempfile.TemporaryDirectory() as tmpdir:
             scan_dir = Path(tmpdir) / "scan"
@@ -105,11 +95,44 @@ class TestEndpoints(unittest.TestCase):
             reports_dir = Path(tmpdir) / "reports"
             reports_dir.mkdir()
 
-            # Create a test file with a "secret"
-            test_file = scan_dir / "config.yaml"
-            test_file.write_text(
-                "api_key: nerdtastic\nhost: 192.168.70.154\n"
-            )
+            original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
+            original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
+            original_scan_path = app_module.SCAN_PATH
+
+            try:
+                app_module.GITLEAKS_SCAN_HOST_PATH = str(scan_dir)
+                app_module.GITLEAKS_REPORTS_HOST_PATH = str(reports_dir)
+                app_module.SCAN_PATH = scan_dir
+
+                mock_report = GitleaksReport(findings=[], exit_code=0)
+                with patch("app.run_gitleaks", return_value=mock_report):
+                    response = self.client.post("/scan", json={
+                        "files": {"config.yaml": "key: value\n"},
+                        "known_secrets": [
+                            {"pattern": "fake-secret-value", "replacement": "${API_KEY}"},
+                        ],
+                        "infrastructure_patterns": [
+                            {"pattern": "10.0.0.", "replacement": "10.10.80."},
+                        ],
+                        "extra_patterns": [
+                            {"pattern": "pve\\d{3}", "replacement": "${PVE_HOST}"},
+                        ],
+                    })
+                self.assertEqual(response.status_code, 200)
+            finally:
+                app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
+                app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
+                app_module.SCAN_PATH = original_scan_path
+
+    def test_scan_with_mock_gitleaks(self):
+        """POST /scan sends files via API, mocked gitleaks returns replaced content."""
+        import app as app_module
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            scan_dir = Path(tmpdir) / "scan"
+            scan_dir.mkdir()
+            reports_dir = Path(tmpdir) / "reports"
+            reports_dir.mkdir()
 
             # Mock gitleaks to return a finding
             mock_report = GitleaksReport(
@@ -117,9 +140,9 @@ class TestEndpoints(unittest.TestCase):
                     GitleaksFinding(
                         rule_id="generic-api-key",
                         file="config.yaml",
-                        secret="nerdtastic",
+                        secret="fake-secret-value",
                         line=1,
-                        match="api_key: nerdtastic",
+                        match="api_key: fake-secret-value",
                     ),
                 ],
                 exit_code=1,
@@ -128,26 +151,29 @@ class TestEndpoints(unittest.TestCase):
             original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
             original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
             original_scan_path = app_module.SCAN_PATH
-            original_reports_path = app_module.REPORTS_PATH
 
             try:
                 app_module.GITLEAKS_SCAN_HOST_PATH = str(scan_dir)
                 app_module.GITLEAKS_REPORTS_HOST_PATH = str(reports_dir)
+                app_module.SCAN_PATH = scan_dir
 
                 with patch("app.run_gitleaks", return_value=mock_report):
                     response = self.client.post("/scan", json={
-                        "scan_path": str(scan_dir),
+                        "files": {
+                            "config.yaml": "api_key: fake-secret-value\nhost: 10.0.0.50\n",
+                        },
                         "llm_validate": False,
                         "known_secrets": [
-                            {"pattern": "nerdtastic", "replacement": "${API_KEY}"},
+                            {"pattern": "fake-secret-value", "replacement": "${API_KEY}"},
                         ],
                         "infrastructure_patterns": [
-                            {"pattern": "192.168.70.154", "replacement": "10.10.80.55"},
+                            {"pattern": "10.0.0.50", "replacement": "10.10.80.55"},
                         ],
                     })
             finally:
                 app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
                 app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
+                app_module.SCAN_PATH = original_scan_path
 
             self.assertEqual(response.status_code, 200)
             data = response.json()
@@ -162,14 +188,13 @@ class TestEndpoints(unittest.TestCase):
             self.assertIn("config.yaml", data["files"])
             replaced = data["files"]["config.yaml"]
             self.assertIn("${API_KEY}", replaced)
-            self.assertNotIn("nerdtastic", replaced)
+            self.assertNotIn("fake-secret-value", replaced)
             self.assertIn("10.10.80.55", replaced)
-            self.assertNotIn("192.168.70.154", replaced)
+            self.assertNotIn("10.0.0.50", replaced)
 
     def test_scan_private_tier(self):
         """Private tier: only known_secrets, no infrastructure_patterns."""
         import app as app_module
-        from gitleaks_parser import GitleaksFinding, GitleaksReport
 
         with tempfile.TemporaryDirectory() as tmpdir:
             scan_dir = Path(tmpdir) / "scan"
@@ -177,17 +202,12 @@ class TestEndpoints(unittest.TestCase):
             reports_dir = Path(tmpdir) / "reports"
             reports_dir.mkdir()
 
-            test_file = scan_dir / "config.yaml"
-            test_file.write_text(
-                "api_key: nerdtastic\nhost: 192.168.70.154\n"
-            )
-
             mock_report = GitleaksReport(
                 findings=[
                     GitleaksFinding(
                         rule_id="generic-api-key",
                         file="config.yaml",
-                        secret="nerdtastic",
+                        secret="fake-secret-value",
                         line=1,
                     ),
                 ],
@@ -196,32 +216,37 @@ class TestEndpoints(unittest.TestCase):
 
             original_scan = app_module.GITLEAKS_SCAN_HOST_PATH
             original_reports = app_module.GITLEAKS_REPORTS_HOST_PATH
+            original_scan_path = app_module.SCAN_PATH
 
             try:
                 app_module.GITLEAKS_SCAN_HOST_PATH = str(scan_dir)
                 app_module.GITLEAKS_REPORTS_HOST_PATH = str(reports_dir)
+                app_module.SCAN_PATH = scan_dir
 
                 with patch("app.run_gitleaks", return_value=mock_report):
                     response = self.client.post("/scan", json={
-                        "scan_path": str(scan_dir),
+                        "files": {
+                            "config.yaml": "api_key: fake-secret-value\nhost: 10.0.0.50\n",
+                        },
                         "llm_validate": False,
                         "known_secrets": [
-                            {"pattern": "nerdtastic", "replacement": "${API_KEY}"},
+                            {"pattern": "fake-secret-value", "replacement": "${API_KEY}"},
                         ],
                         # No infrastructure_patterns → private tier
                     })
             finally:
                 app_module.GITLEAKS_SCAN_HOST_PATH = original_scan
                 app_module.GITLEAKS_REPORTS_HOST_PATH = original_reports
+                app_module.SCAN_PATH = original_scan_path
 
             self.assertEqual(response.status_code, 200)
             data = response.json()
 
             replaced = data["files"]["config.yaml"]
             self.assertIn("${API_KEY}", replaced)
-            self.assertNotIn("nerdtastic", replaced)
+            self.assertNotIn("fake-secret-value", replaced)
             # Infrastructure PRESERVED in private tier
-            self.assertIn("192.168.70.154", replaced)
+            self.assertIn("10.0.0.50", replaced)
 
     def test_validate_empty_findings(self):
         """POST /validate with empty findings."""

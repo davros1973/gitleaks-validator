@@ -253,11 +253,11 @@ class PatternReplacement(BaseModel):
 
 class ScanRequest(BaseModel):
     """Request body for POST /scan."""
-    scan_path: Optional[str] = Field(
-        None,
+    files: Dict[str, str] = Field(
+        ...,
         description=(
-            "Path to directory to scan (inside shared volume). "
-            "Defaults to /shared/scan."
+            "Map of filename → content to scan. "
+            "All files are sent via the API body."
         ),
     )
     llm_validate: bool = Field(
@@ -447,15 +447,20 @@ async def validate_findings(request: ValidateRequest):
 async def scan_directory(request: ScanRequest):
     """Scan files, validate findings, apply caller-controlled replacements.
 
+    Files are sent in the request body as a ``files`` dict (filename → content).
+    The server stages them to the shared scan volume, triggers gitleaks,
+    validates findings, applies replacements, and returns modified content.
+
     Flow:
-      1. Generate TOML from ``extra_patterns`` (merged with ``toml_config``)
-      2. Trigger gitleaks container (built-in 222 + custom rules)
-      3. Match findings against ``known_secrets`` → auto true-positive,
+      1. Stage caller's files to the shared scan volume
+      2. Generate TOML from ``extra_patterns`` (merged with ``toml_config``)
+      3. Trigger gitleaks container (built-in 222 + custom rules)
+      4. Match findings against ``known_secrets`` → auto true-positive,
          replaced with caller's specified replacement
-      4. LLM-validate remaining findings (if ``validate`` is true)
-      5. Apply secret replacements to file content
-      6. Apply ``infrastructure_patterns`` find-and-replace on top
-      7. Return modified file contents in response
+      5. LLM-validate remaining findings (if ``llm_validate`` is true)
+      6. Apply secret replacements to file content
+      7. Apply ``infrastructure_patterns`` find-and-replace on top
+      8. Return modified file contents in response
 
     Caller controls the output tier:
       - Private: send ``known_secrets`` only → secrets replaced
@@ -474,15 +479,43 @@ async def scan_directory(request: ScanRequest):
             ),
         )
 
-    start = time.monotonic()
-    scan_path = Path(request.scan_path) if request.scan_path else SCAN_PATH
-
-    if not scan_path.exists():
+    if not request.files:
         raise HTTPException(
             status_code=400,
-            detail=f"Scan path does not exist: {scan_path}",
+            detail="No files provided. Send files as {filename: content}.",
         )
 
+    start = time.monotonic()
+
+    # --- 0. Stage caller's files to the shared scan volume ---
+    scan_path = SCAN_PATH
+    # Clear existing scan content.  ignore_errors handles rare
+    # permission issues from cross-container UID mapping.
+    if scan_path.exists():
+        shutil.rmtree(scan_path, ignore_errors=True)
+    # Recreate and ensure it's empty — if rmtree partially failed,
+    # overwrite any leftover files with caller's content.
+    scan_path.mkdir(parents=True, exist_ok=True)
+    # Remove any stragglers that rmtree couldn't delete
+    for leftover in scan_path.iterdir():
+        try:
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
+            else:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass  # Best effort — gitleaks may ignore stale files
+
+    for filename, content in request.files.items():
+        # Prevent path traversal — strip ".." components and leading "/"
+        parts = Path(filename).parts
+        safe_parts = [p for p in parts if p not in ("..", "/", "\\")]
+        safe_name = Path(*safe_parts) if safe_parts else Path(Path(filename).name)
+        fpath = scan_path / safe_name
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(content, encoding="utf-8")
+
+    logger.info("Staged %d files from API request", len(request.files))
     # --- 1. Build gitleaks config ---
     toml_parts = []
     if request.toml_config:

@@ -1,14 +1,10 @@
-![vLLM LLM Backend](https://img.shields.io/badge/vLLM-LLM%20Backend-green)
-![Python 3.11](https://img.shields.io/badge/Python-3.11-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-Latest-blue)
-![Docker](https://img.shields.io/badge/Docker-Ready-blue)
+# gitleaks-validator
 
-# Gitleaks Validator
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.128+-green.svg)](https://fastapi.tiangolo.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A network-accessible FastAPI wrapper around the [gitleaks](https://github.com/gitleaks/gitleaks) Docker container. Receives scan requests via HTTP, triggers the existing gitleaks container via Docker API, validates findings with a local LLM, and produces two sanitised output tiers:
-
-- **Private**: Secrets replaced, infrastructure preserved — for internal downstream processing.
-- **Public**: Secrets AND infrastructure replaced — safe for external sharing.
+A Dockerised FastAPI service that wraps [gitleaks](https://github.com/gitleaks/gitleaks) for network-accessible secret scanning. The caller controls what gets replaced by sending per-request patterns — the server has no notion of "public" vs "private" output.
 
 ## ⚠️ AI-Generated Content Notice
 
@@ -32,262 +28,350 @@ Released under the **MIT License**. Given the AI-generated nature:
 
 ---
 
-## What It Does
+## How It Works
 
-You have documentation or configuration files that may contain secrets (API keys, tokens, passwords) and infrastructure details (IPs, hostnames, VLANs). You want to:
+You POST files (as JSON text, not multipart) to `/scan` along with patterns describing what you consider secrets and infrastructure. The service:
 
-1. **Scan** files for secrets by calling the existing gitleaks container over Docker API
-2. **Validate** findings with a local LLM to filter false positives (placeholders, examples)
-3. **Skip** known secrets — values you already know must be replaced, without wasting LLM calls
-4. **Replace** confirmed secrets with `${PLACEHOLDER}` tokens
-5. **Detect infrastructure** — IPs, hostnames, VLANs, domains, paths, MAC addresses, container IDs — via config-driven regex patterns
-6. **Produce two output tiers**:
-   - **Private**: Secrets replaced with `${PLACEHOLDER}` syntax, infrastructure preserved
-   - **Public**: Secrets AND infrastructure replaced with `${PLACEHOLDER}` syntax
+1. Stages the files internally
+2. Runs gitleaks (via Docker socket — a companion gitleaks container)
+3. Matches findings against your `known_secrets` (auto true-positive, no LLM needed)
+4. Optionally LLM-validates remaining findings via an OpenAI-compatible endpoint
+5. Applies replacements (secrets first, then infrastructure) — longest match first
+6. Returns the modified file contents in the response
+
+You get back the same files with secrets and infrastructure replaced. The caller decides what to replace by choosing what patterns to send.
+
+## Prerequisites
+
+- **Docker** and **Docker Compose** on the host
+- **A gitleaks image** — the official `ghcr.io/gitleaks/gitleaks:latest` or a private registry copy
+- **Docker socket** — the validator container needs `/var/run/docker.sock` mounted so it can `docker run` the gitleaks container
+- **(Optional) An OpenAI-compatible LLM endpoint** — for validating unknown findings. Without it, all gitleaks findings are treated as true positives. Any vLLM, Ollama, or OpenAI-compatible server works.
+
+## Quick Start
+
+### 1. Build the image
+
+```bash
+docker build -t gitleaks-validator:latest .
+```
+
+### 2. Create a Compose file
+
+```yaml
+# compose.yaml with made-up values
+services:
+  gitleaks:
+    image: ghcr.io/gitleaks/gitleaks:latest
+    container_name: gitleaks
+    profiles: [scan]  # On-demand only — not started with docker compose up
+    volumes:
+      - scan-data:/scan:ro
+      - reports:/reports
+    entrypoint: ["gitleaks"]
+
+  validator:
+    image: gitleaks-validator:latest
+    container_name: gitleaks-validator
+    restart: unless-stopped
+    ports:
+      - "8209:8000"
+    environment:
+      # --- Required: host paths for Docker volume mounts ---
+      # These are the HOST-SIDE paths that get passed to `docker run`
+      # when launching the gitleaks container. They must match the
+      # volume mounts below.
+      GITLEAKS_SCAN_HOST_PATH: /path/to/shared/scan
+      GITLEAKS_REPORTS_HOST_PATH: /path/to/shared/reports
+
+      # --- Required: gitleaks image name ---
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:latest
+
+      # --- Optional: LLM for validating unknown findings ---
+      # Without these, all findings default to true positive.
+      # VLLM_PRIMARY_BASE_URL: http://your-llm-host:8000/v1
+      # VLLM_PRIMARY_API_KEY: your-api-key
+      # LLM_MODEL: auto  # or a specific model name
+
+      # --- Optional: gitleaks config path ---
+      # GITLEAKS_CONFIG_HOST_PATH: /path/to/shared/config
+
+      # --- Optional: tuning ---
+      # MAX_WORKERS: 4        # Max concurrent LLM validation calls
+      # LOG_LEVEL: INFO
+    volumes:
+      # Docker socket — required for triggering gitleaks container
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Shared volumes — must match GITLEAKS_*_HOST_PATH above
+      - /path/to/shared/scan:/shared/scan
+      - /path/to/shared/reports:/shared/reports
+      # Optional: custom gitleaks TOML rules
+      # - /path/to/shared/config:/shared/config
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  scan-data:
+  reports:
+```
+
+### 3. Start the service
+
+```bash
+docker compose up -d validator
+```
+
+### 4. Test it
+
+```bash
+# Health check
+curl http://localhost:8103/health
+
+# Scan some files
+curl -X POST http://localhost:8103/scan \
+  -H "Content-Type: application/json" \
+  -d '{
+    "files": {
+      "config.yaml": "api_key: sk-proj-abc123xyz\ndb_host: 10.0.0.50\n"
+    },
+    "known_secrets": [
+      {"pattern": "sk-proj-abc123xyz", "replacement": "${API_KEY}"}
+    ],
+    "infrastructure_patterns": [
+      {"pattern": "10.0.0.50", "replacement": "${DB_HOST}"}
+    ]
+  }'
+```
+
+### Volume Permissions
+
+The validator container writes files to the shared scan volume. If you run the validator in an unprivileged container or with user namespacing, the shared volume directories must be writable by the container's mapped UID. Symptoms of a permissions problem: HTTP 500 with `PermissionError` in the container logs.
+
+Fix by ensuring the shared directories are owned by the UID your container runs as:
+
+```bash
+# Check what UID the container uses
+docker exec gitleaks-validator id
+
+# Set ownership on the host-side shared directories
+chown -R <uid>:<gid> /path/to/shared/scan /path/to/shared/reports
+```
 
 ## Architecture
 
 ```
-┌──────────────────────────────────────────┐
-│  Caller (doc-sanitiser, scripts, etc.)   │
-│  HTTP POST to http://<host>:8103/scan    │
-└──────────────┬───────────────────────────┘
-               │ HTTP (IP:port)
-               ▼
-┌──────────────────────────────────────────┐
-│  Gitleaks Validator Container (port 8103)│
-│  FastAPI + Docker CLI                    │
-│                                          │
-│  POST /scan                              │
-│    1. Trigger gitleaks container (Docker) │
-│    2. Parse JSON findings                │
-│    3. Filter known secrets               │
-│    4. LLM-validate unknowns             │
-│    5. Replace secrets → both tiers       │
-│    6. Detect infrastructure (regex)      │
-│    7. Replace infra → public only        │
-│                                          │
-│  POST /validate                          │
-│    • Validate pre-existing report        │
-│                                          │
-│  POST /replace                           │
-│    • Apply replacements to files         │
-│                                          │
-├──────────────────────────────────────────┤
-│  Docker socket: /var/run/docker.sock     │
-│  Shared host volumes:                    │
-│    /shared/scan    = /mnt/gitleaks/scan  │
-│    /shared/reports = /mnt/gitleaks/reports│
-│    /shared/config  = /mnt/gitleaks/config│
-│    /shared/output/ = /mnt/gitleaks/output│
-│      ├── public/                         │
-│      └── private/                        │
-└────────────┬──────────┬─────────────────┘
-             │          │ LLM calls via HTTP
-             │          ▼
-             │   ┌──────────────────────┐
-             │   │  vLLM Server         │
-             │   │  (OpenAI-compatible) │
-             │   └──────────────────────┘
-             │ docker run (via socket)
-             ▼
-┌──────────────────────────────────────────┐
-│  Gitleaks Container (existing, unchanged)│
-│  ghcr.io/gitleaks/gitleaks:latest        │
-│  Reads /scan, writes /reports            │
-│  222 built-in rules + custom TOML        │
-└──────────────────────────────────────────┘
+┌────────────────────────────────────────────────────┐
+│  Caller (doc-sanitiser, CI, etc.)                  │
+│  Sends: known_secrets, infrastructure_patterns,    │
+│         extra_patterns, file contents              │
+└──────────────────────┬─────────────────────────────┘
+                       │ POST /scan
+                       ▼
+┌────────────────────────────────────────────────────┐
+│  gitleaks-validator container  (port 8103)         │
+│  FastAPI + Docker CLI                              │
+│                                                    │
+│  1. Accept files from API request body             │
+│  2. Stage to shared scan volume (internal)         │
+│  3. Convert extra_patterns → gitleaks TOML rules   │
+│  4. docker run gitleaks (via Docker socket)        │
+│  5. Match findings against known_secrets           │
+│  6. LLM-validate remaining findings (optional)     │
+│  7. Apply secret replacements (longest first)      │
+│  8. Apply infrastructure_patterns (longest first)  │
+│  9. Return modified file contents                  │
+└──────────────────────┬─────────────────────────────┘
+                       │ docker run
+                       ▼
+┌────────────────────────────────────────────────────┐
+│  gitleaks container                                │
+│  222 built-in rules + caller's extra_patterns      │
+└────────────────────────────────────────────────────┘
 ```
 
-## Key Features
+**Why Docker socket?** The validator doesn't bundle gitleaks — it calls a companion gitleaks container via `docker run`. This means gitleaks updates are independent of validator updates, and you can pin whichever gitleaks version you want.
 
-- **Network API**: HTTP endpoints replace CLI invocation — call via IP:port from any client.
-- **Docker orchestration**: Calls the existing gitleaks container via Docker socket — no gitleaks binary bundled.
-- **LLM validation**: Local LLM classifies findings as true/false positives. Secrets never leave your network.
-- **Known secret fast-path**: Configure known secret values that skip LLM validation entirely (faster, deterministic).
-- **Conservative defaults**: Any LLM error or ambiguity → true positive (never skip a real secret).
-- **Two-tier output**: Private (secrets only) and public (secrets + infrastructure) — consistently different.
-- **Infrastructure detection**: Config-driven regex patterns for RFC 1918 IPs, subnets, hostnames, VLANs, domains, MAC addresses, container IDs, paths, PVE hosts.
-- **Deterministic placeholders**: `${RULE_NAME}` for secrets, `${INTERNAL_IP_1}` / `${HOSTNAME_1}` for infrastructure — per-category counters ensure unique naming.
-- **Robust LLM parsing**: Handles think-tags, markdown fences, preamble text in LLM responses.
-- **Retry logic**: Exponential backoff for 429, flat retry for 5xx — handles vLLM under load.
-- **Lightweight container**: python:3.11-slim + Docker CLI. No ML frameworks, no GPU required.
-- **Stdlib LLM client**: Zero external dependencies for LLM communication (urllib only).
+## Pattern-Driven API
 
-## API
+### POST /scan
 
-### `GET /`
+The core endpoint. Accepts file contents and three pattern lists:
 
-Service info and status.
+| Field | Type | Purpose | LLM? |
+|-------|------|---------|------|
+| `files` | `{filename: content}` | **Required.** Map of filename → content to scan. Sent in the request body. | — |
+| `known_secrets` | `[{pattern, replacement}]` | Values the caller knows are secrets — auto true-positive | Skipped |
+| `infrastructure_patterns` | `[{pattern, replacement}]` | Find-replace for infrastructure values (IPs, hostnames, etc.) | N/A |
+| `extra_patterns` | `[{pattern, replacement}]` | Additional gitleaks detection rules beyond the built-in 222 | Yes (if enabled) |
+| `llm_validate` | `bool` | Whether to LLM-validate unknown findings (default: `true`) | — |
+| `toml_config` | `str` | Raw gitleaks TOML config (advanced, merged with extra_patterns) | — |
 
-### `GET /health`
+### Replacement Ordering
 
-Health check — verifies Docker, gitleaks image, and LLM connectivity.
+1. Gitleaks scans with 222 built-in rules + `extra_patterns` (converted to TOML)
+2. Findings matched against `known_secrets` → auto true-positive, caller's replacement used
+3. Remaining findings LLM-validated (if `llm_validate: true`)
+4. Secret replacements applied to file content (**longest match first**)
+5. `infrastructure_patterns` applied on top (**longest match first**)
+6. Modified file contents returned in response `files` dict
 
-### `POST /scan`
+Longest-first ordering prevents partial matches — `10.0.0.50` is always replaced before `10.0.0.` regardless of JSON order.
 
-Full pipeline: trigger gitleaks container → validate → optionally replace.
+### Two-Tier Usage
 
-```json
-{
-    "scan_path": "/shared/scan",
-    "toml_config": null,
-    "validate": true,
-    "replace": false
-}
-```
-
-Files must be pre-staged in the shared scan volume. The validator triggers the gitleaks container via Docker, reads the report, validates findings, and returns results.
-
-### `POST /validate`
-
-Validate pre-existing gitleaks findings (no gitleaks scan needed).
-
-```json
-{
-    "findings": [
-        {
-            "RuleID": "generic-api-key",
-            "Description": "Generic API Key",
-            "File": "config.yaml",
-            "StartLine": 10,
-            "Match": "api_key = sk-1234567890",
-            "Secret": "sk-1234567890",
-            "Entropy": 3.5
-        }
-    ],
-    "file_contents": {
-        "config.yaml": "line1\nline2\n..."
-    }
-}
-```
-
-### `POST /replace`
-
-Apply replacements to files from pre-validated findings.
-
-```json
-{
-    "input_path": "/shared/scan",
-    "findings": [...],
-    "public_output_path": "/shared/output/public",
-    "private_output_path": "/shared/output/private"
-}
-```
-
-## Configuration
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `VLLM_PRIMARY_BASE_URL` | *(none)* | vLLM OpenAI-compatible base URL (e.g. `http://host:8000/v1`) |
-| `VLLM_PRIMARY_API_KEY` | *(none)* | vLLM Bearer token |
-| `LLM_MODEL` | `auto` | Model name or `auto` to detect from vLLM `/v1/models` |
-| `KNOWN_SECRETS` | *(none)* | Comma-separated known secret values (skip LLM) |
-| `GITLEAKS_IMAGE` | `ghcr.io/gitleaks/gitleaks:latest` | Docker image for gitleaks container |
-| `GITLEAKS_SCAN_HOST_PATH` | *(required)* | Docker host path for scan volume |
-| `GITLEAKS_REPORTS_HOST_PATH` | *(required)* | Docker host path for reports volume |
-| `GITLEAKS_CONFIG_HOST_PATH` | *(none)* | Docker host path for config volume |
-| `MAX_WORKERS` | `4` | Max concurrent LLM validation calls |
-| `LOG_LEVEL` | `INFO` | Logging level |
-| `INTERNAL_SUBNETS` | *(none)* | Comma-separated CIDR subnets for high-confidence IP detection |
-| `KNOWN_HOSTNAMES` | *(none)* | Comma-separated hostnames to detect |
-| `INTERNAL_DOMAINS` | *(none)* | Comma-separated internal domains to detect |
-| `VLAN_IDS` | *(none)* | Comma-separated VLAN IDs to detect |
-| `INTERNAL_PATHS` | *(none)* | Comma-separated path prefixes to detect |
-
-**Note**: RFC 1918 IPs (10.x, 172.16-31.x, 192.168.x), MAC addresses, SSH paths, PVE hosts, and LXC container IDs are always detected by generic patterns, even without explicit configuration. The config-driven patterns provide higher confidence scoring for your specific infrastructure.
-
-## Local Development
-
-### Prerequisites
-
-- Python 3.11+
-- Docker (for gitleaks container orchestration)
-- Access to a vLLM endpoint (optional — service runs without, using conservative defaults)
-
-### Setup
+The caller controls output tiers by what patterns it sends:
 
 ```bash
-cd gitleaks-validator
+# Private tier — secrets replaced, infrastructure preserved (made up values)
+curl -X POST http://host:8209/scan \
+  -H "Content-Type: application/json" \
+  -d '{
+    "files": {
+      "config.yaml": "api_key: sk-proj-abc123xyz\nhost: 10.0.0.50\n"
+    },
+    "known_secrets": [
+      {"pattern": "sk-proj-abc123xyz", "replacement": "${API_KEY}"}
+    ],
+    "llm_validate": true
+  }'
 
-# Install dependencies
-pip install -r requirements.txt
-
-# Copy environment config
-cp .env.example .env
-# Edit .env with your endpoint details
-
-# Run locally
-uvicorn app:app --host 0.0.0.0 --port 8000 --reload
-
-# Run tests
-python -m unittest discover tests -v
+# Public tier — secrets AND infrastructure replaced
+curl -X POST http://host:8209/scan \
+  -H "Content-Type: application/json" \
+  -d '{
+    "files": {
+      "config.yaml": "api_key: sk-proj-abc123xyz\nhost: 10.0.0.50\n"
+    },
+    "known_secrets": [
+      {"pattern": "sk-proj-abc123xyz", "replacement": "${API_KEY}"}
+    ],
+    "infrastructure_patterns": [
+      {"pattern": "10.0.0.50", "replacement": "10.10.80.55"},
+      {"pattern": "lab.internal", "replacement": "example.internal"}
+    ],
+    "llm_validate": true
+  }'
 ```
 
-## Deployment
+### Response
 
-This container is deployed as part of the gitleaks Docker Compose stack. See the stack compose.yaml for volume mounts, Docker socket access, and secrets injection.
+```json
+{
+  "gitleaks_exit_code": 1,
+  "total_findings": 3,
+  "true_positives": 2,
+  "false_positives": 1,
+  "known_secrets_matched": 1,
+  "files": {
+    "config.yaml": "modified content with replacements applied..."
+  },
+  "replacements_applied": {
+    "sk-proj-abc123xyz": "${API_KEY}",
+    "10.0.0.50": "10.10.80.55"
+  },
+  "processing_time_seconds": 1.23,
+  "model": "your-model-name"
+}
+```
 
-### Docker Socket
+### Other Endpoints
 
-The validator container needs Docker socket access (`/var/run/docker.sock`) to trigger the gitleaks container. This is mounted in the compose.yaml.
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/` | Service info (version, model, endpoints) |
+| `GET` | `/health` | Health check (Docker socket, gitleaks image, LLM) |
+| `POST` | `/validate` | Validate pre-existing gitleaks findings via LLM |
+| `POST` | `/replace` | Replace validated secrets in files (legacy) |
 
-### Shared Volumes
+## Client Configuration
 
-The validator and gitleaks containers share the same host directories:
-- `/mnt/gitleaks/scan` — files to scan
-- `/mnt/gitleaks/reports` — gitleaks JSON output
-- `/mnt/gitleaks/config` — custom TOML configs
+The project `.env` (gitignored) configures the client-side tools and integration tests:
 
-### Environment and Secrets
+```bash
+GITLEAKS_VALIDATOR_URL=http://your-docker-host:8209
+```
 
-Secrets are managed via environment variables, injected at deploy time. The `secrets.env.template` file shows the required variables with `${PLACEHOLDER}` syntax — real values are never stored in this repository.
+See [.env.example](.env.example) for the template.
+
+## Server Environment Variables
+
+These are set on the **validator container** (via `docker compose` environment or env_file):
+
+| Variable | Required | Default | Purpose |
+|----------|----------|---------|---------|
+| `GITLEAKS_SCAN_HOST_PATH` | **Yes** | — | Host-side path to the shared scan directory |
+| `GITLEAKS_REPORTS_HOST_PATH` | **Yes** | — | Host-side path to the shared reports directory |
+| `GITLEAKS_IMAGE` | **Yes** | `ghcr.io/gitleaks/gitleaks:latest` | Gitleaks container image to use |
+| `VLLM_PRIMARY_BASE_URL` | No | — | OpenAI-compatible LLM endpoint (e.g. `http://host:8000/v1`) |
+| `VLLM_PRIMARY_API_KEY` | No | — | API key for the LLM endpoint |
+| `LLM_MODEL` | No | `auto` | Model name (or `auto` to detect from endpoint) |
+| `GITLEAKS_CONFIG_HOST_PATH` | No | — | Host-side path for custom gitleaks TOML configs |
+| `KNOWN_SECRETS` | No | — | Comma-separated secret values to auto-classify server-side |
+| `MAX_WORKERS` | No | `4` | Max concurrent LLM validation calls |
+| `LOG_LEVEL` | No | `INFO` | Logging level |
+
+Without the LLM variables, the service still works — it just treats all gitleaks findings as true positives and applies replacements for any `known_secrets` you send per-request.
+
+## Running Tests
+
+```bash
+cd /path/to/gitleaks-validator
+
+# Unit + API tests (fast, no Docker/LLM needed)
+PYTHONPATH=. python3 -m unittest discover tests -v
+
+# Integration tests against live service (requires .env with endpoint URL)
+python3 tools/check_validator.py --test
+
+# Health check only
+python3 tools/check_validator.py
+
+# Full suite (health + integration)
+python3 tools/check_validator.py --all
+```
+
+## Tooling
+
+| Tool | Purpose |
+|------|---------|
+| `tools/check_validator.py` | Health check + integration tests |
+| `tools/test_documents/` | Test corpus (clean, secrets, infra, mixed) |
+| `@validator` agent | VS Code Copilot agent for health/test/scan |
 
 ## Project Structure
 
 ```
 gitleaks-validator/
-├── app.py                  # FastAPI application and endpoints
-├── llm_client.py           # Stdlib-only OpenAI-compatible LLM client
-├── gitleaks_parser.py       # Gitleaks JSON report parser
-├── gitleaks_runner.py       # Docker orchestrator — triggers gitleaks container
-├── validator.py            # LLM-powered finding validation + known-secret fast-path
-├── replacer.py             # Secret + infrastructure replacement engine
-├── infrastructure.py        # Config-driven infrastructure detection + replacement
-├── requirements.txt        # Python dependencies (FastAPI, uvicorn, pydantic)
-├── Dockerfile              # Python 3.11-slim + Docker CLI
-├── .env.example            # Example environment configuration
-├── LICENSE                 # MIT License
-├── .gitignore
-├── .dockerignore
-└── tests/
-    ├── __init__.py
-    ├── test_core.py         # Unit tests for parser, validator, replacer, infrastructure
-    └── test_api.py          # FastAPI endpoint tests
+├── app.py                        # FastAPI endpoints
+├── llm_client.py                 # Stdlib-only LLM client
+├── gitleaks_parser.py            # Gitleaks JSON parser
+├── gitleaks_runner.py            # Docker orchestrator
+├── validator.py                  # LLM validation + known-secret fast-path
+├── replacer.py                   # Secret replacement engine
+├── infrastructure.py             # Infrastructure detection
+├── requirements.txt              # Python deps
+├── Dockerfile                    # python:3.11-slim + Docker CLI
+├── .env.example                  # Client config template
+├── .github/
+│   ├── copilot-instructions.md   # Project rules and conventions
+│   └── agents/
+│       └── validator.agent.md    # @validator Copilot agent
+├── tools/
+│   ├── check_validator.py        # Health check + integration tests
+│   └── test_documents/           # Test corpus
+├── tests/
+│   ├── test_core.py              # Unit tests (87 tests)
+│   └── test_api.py               # FastAPI endpoint tests (8 tests)
+└── LICENSE
 ```
 
-## Integration
+## Licence
 
-This service exposes a clean REST API that replaces direct gitleaks CLI invocation:
+Released under the [MIT License](LICENSE).
 
-1. **Caller** stages files in the shared scan volume and calls `POST /scan`
-2. **Validator** triggers gitleaks container via Docker, validates with LLM, detects infrastructure
-3. **Caller** reads results from the API response or shared output directories
-
-The public/private output directories provide the two-tier sanitisation model:
-- **Private output** → secrets removed, infrastructure intact → downstream analysis
-- **Public output** → secrets AND infrastructure removed → safe for external sharing
-
-### Before (direct gitleaks CLI)
-
-```bash
-pct exec 841 -- docker compose -f /opt/stacks/gitleaks/compose.yaml run --rm gitleaks dir -v /scan
-```
-
-### After (HTTP API via validator)
-
-```bash
-curl -X POST http://192.168.70.171:8103/scan \
-  -H 'Content-Type: application/json' \
-  -d '{"validate": true, "replace": true}'
-```
+This project was generated with AI assistance — see the
+[AI-Generated Content Notice](#️-ai-generated-content-notice) above.

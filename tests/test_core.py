@@ -584,14 +584,14 @@ class TestInfrastructureDetector(unittest.TestCase):
 
     def test_detect_pve_host(self):
         detector = InfrastructureDetector()
-        matches = detector.scan_text("running on pve253")
+        matches = detector.scan_text("running on pve999")
         pve_matches = [m for m in matches if m.category == InfraCategory.PVE_HOST]
         self.assertEqual(len(pve_matches), 1)
-        self.assertEqual(pve_matches[0].text, "pve253")
+        self.assertEqual(pve_matches[0].text, "pve999")
 
     def test_detect_lxc_container_id(self):
         detector = InfrastructureDetector()
-        matches = detector.scan_text("LXC 841 is running")
+        matches = detector.scan_text("LXC 100 is running")
         ct_matches = [m for m in matches if m.category == InfraCategory.CONTAINER_ID]
         self.assertEqual(len(ct_matches), 1)
 
@@ -748,10 +748,10 @@ class TestGenerateTomlRules(unittest.TestCase):
 
     def test_single_pattern(self):
         """Single pattern produces valid TOML rule block."""
-        result = generate_toml_rules([("nerdtastic", "${API_KEY}")])
+        result = generate_toml_rules([("fake-secret-value", "${API_KEY}")])
         self.assertIn("[[rules]]", result)
         self.assertIn('id = "extra-000"', result)
-        self.assertIn("nerdtastic", result)
+        self.assertIn("fake-secret-value", result)
 
     def test_multiple_patterns(self):
         """Multiple patterns get sequential IDs."""
